@@ -46,7 +46,7 @@ adb shell am start -n local.glasscam/.MainActivity --es cmd button-on --es allow
 ```
 Then:
 - **Hold** the camera button: the app starts and calls your computer. Hold again, or swipe down, to stop.
-- **A quick press** still takes the normal photo. The Glass itself decides what a hold is; the Android 4.0.4 unit counts from about a quarter of a second.
+- **A quick press** still takes the normal photo. The Glass itself decides what a hold is; the Android 4.0.4 unit counts from about a quarter of a second, the Android 4.4.4 unit from half a second.
 - It replaces the Glass's own "hold to record a video". `--es cmd button-off` gives that back.
 - Nothing runs while you don't use it: Android wakes the app when the button is held.
 - If the Glass was asleep with its Wi-Fi off, the display says "connecting..." until the Wi-Fi is back, for at most 45 seconds. Then it calls. While the app runs, the Wi-Fi stays on.
@@ -64,7 +64,10 @@ The word is sent unencrypted: it keeps other devices on your network from trigge
 
 For tests, `--es cmd press` does the same as a hold. With `--ez pattern true` in the `button-on` line it shows a test picture instead of the camera.
 
-The button start was tested on Android 4.0.4 with `press` and the test picture. The physical button and Android 4.4.4 are not tested yet.
+From a dark display (version 1.3), the app lights the display and waits until its screen is in front, for at most 5 seconds; only then does it open the camera. If the screen doesn't come up, it refuses.
+
+The button start was tested on Android 4.0.4 and 4.4.4 with `press` and the test picture. The physical button is not tested yet.
+On Android 4.4.4 leave `hd` off for a smooth picture: the test picture ran at 14.6 frames/s without it and 8 to 12 with it.
 
 ## Longer battery: Wi-Fi off while the Glass sleeps
 Android can turn the Wi-Fi off some time after the display goes dark, and on again with the display. Android 4.0 on the Glass has no screen or command for that setting, so the app can change it:
@@ -91,5 +94,7 @@ Keep that key: an update signed with another key can't be installed over the app
 On Android 4.4.4 over Wi-Fi: 15 frames/s at 640x360, 24 ms typical delay from the app to the computer, about 40 minutes of live video on one charge (estimate from a 2-minute run).
 
 On Android 4.0.4, version 1.1, started with `press` and the test picture: the call reached the computer after 80 ms and the first picture came 0.8 to 0.9 s after that; 14.5 to 15 frames/s.
+
+On Android 4.4.4, version 1.3, test picture, from a dark display: first picture 1.4 s after `press` (4 runs), 2.7 to 3.9 s with `hd` (4 runs).
 
 The same with version 1.2, on Android 4.0.4 and on the cable: first picture 1.1 s after `press` with the Wi-Fi on, 3.3 to 3.6 s from sleep with the Wi-Fi off (4 runs; about 2.5 s of it is the Wi-Fi coming back).

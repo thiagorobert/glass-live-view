@@ -5,8 +5,8 @@
      The receiver starts it too, when the Glass's camera button is held and that was switched on (see ButtonReceiver). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="local.glasscam"
-    android:versionCode="3"
-    android:versionName="1.2">
+    android:versionCode="4"
+    android:versionName="1.3">
 
     <uses-sdk android:minSdkVersion="15" android:targetSdkVersion="19" />
 

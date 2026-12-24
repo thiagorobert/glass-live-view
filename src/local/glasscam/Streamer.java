@@ -76,7 +76,7 @@ import java.util.concurrent.TimeUnit;
  */
 class Streamer {
     static final String TAG = "glasscam";
-    static final String VERSION = "1.2";
+    static final String VERSION = "1.3";
 
     interface Ui {
         boolean showLive();         // put liveText() on the display now; false = the screen isn't showing

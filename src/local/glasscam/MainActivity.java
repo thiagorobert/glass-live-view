@@ -7,6 +7,8 @@ import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -41,8 +43,10 @@ public class MainActivity extends Activity implements Streamer.Ui {
     private final Handler main = new Handler(Looper.getMainLooper());
     private TextView title, detail;
     private Streamer streamer;
-    private volatile boolean visible = false;
-    private boolean ended = false;
+    private volatile boolean visible = false, focused = false;
+    private volatile long begunMs = 0;
+    private static final int FRONT_MS = 5000;       // how long the display and this screen may take to come up
+    private volatile boolean ended = false;
     private boolean pressing = false;       // the camera button went down while this screen had it
 
     private final Runnable leftScreen = new Runnable() { public void run() {
@@ -104,7 +108,7 @@ public class MainActivity extends Activity implements Streamer.Ui {
             }
             if ("wifi-sleep".equals(cmd)) { message("Wi-Fi in sleep", WifiSleep.apply(this, i)); return; }
             if ("press".equals(cmd)) {                         // the same way in as a real hold, for this app only
-                long t = android.os.SystemClock.uptimeMillis();
+                long t = SystemClock.uptimeMillis();
                 sendOrderedBroadcast(new Intent(Intent.ACTION_CAMERA_BUTTON).setClass(this, ButtonReceiver.class).putExtra(Intent.EXTRA_KEY_EVENT,
                         new KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_CAMERA, 1, 0, -1, 0, KeyEvent.FLAG_LONG_PRESS)), null);
                 finish();
@@ -126,19 +130,31 @@ public class MainActivity extends Activity implements Streamer.Ui {
             return;
         }
         ended = false;
+        begunMs = SystemClock.elapsedRealtime();
+        light();
         refresh();
         main.postDelayed(tick, 1000);
     }
 
+    /** Lights a dark display. From then on this screen's own flag keeps it lit; the lock lapses by itself. */
+    @SuppressWarnings("deprecation")
+    private void light() {
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        if (pm.isScreenOn()) return;
+        pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP, TAG + " display").acquire(FRONT_MS);
+    }
+
     @Override protected void onResume() { super.onResume(); visible = true; main.removeCallbacks(leftScreen); }
 
-    // Starting while the display is asleep can bounce through onStop once, hence the short grace. No capture can begin
-    // while the screen is not showing (showLive returns false then).
+    @Override public void onWindowFocusChanged(boolean has) { super.onWindowFocusChanged(has); focused = has; }
+
+    // Starting while the display is asleep can bounce through onStop once, hence the grace, longer just after a start. No
+    // capture can begin while the screen is not showing (showLive returns false then).
     @Override protected void onStop() {
         super.onStop();
         visible = false;
         main.removeCallbacks(leftScreen);
-        main.postDelayed(leftScreen, 1500);
+        main.postDelayed(leftScreen, Math.max(1500, begunMs + FRONT_MS - SystemClock.elapsedRealtime()));
     }
 
     @Override protected void onDestroy() {
@@ -215,15 +231,22 @@ public class MainActivity extends Activity implements Streamer.Ui {
 
     // ---- Streamer.Ui (called from the server's threads)
 
-    /** Puts the current live state on the display and waits until it is there. False if this screen isn't showing. */
+    /** This screen is in front on a lit display. */
+    private boolean inFront() { return visible && focused && ((PowerManager) getSystemService(POWER_SERVICE)).isScreenOn(); }
+
+    /**
+     * Puts the current live state on the display and waits until it is there. False if this screen isn't showing. After a
+     * start from a dark display the computer can be quicker than the display, so just after a start this waits for the display first.
+     */
     @Override public boolean showLive() {
-        if (!visible) return false;
+        while (!inFront() && !ended && SystemClock.elapsedRealtime() - begunMs < FRONT_MS) SystemClock.sleep(30);
+        if (!inFront()) return false;
         final CountDownLatch done = new CountDownLatch(1);
         main.post(new Runnable() { public void run() {
             refresh();
             title.postDelayed(new Runnable() { public void run() { done.countDown(); } }, 50);
         }});
-        try { return done.await(2, TimeUnit.SECONDS) && visible; } catch (InterruptedException e) { return false; }
+        try { return done.await(2, TimeUnit.SECONDS) && inFront(); } catch (InterruptedException e) { return false; }
     }
 
     @Override public void changed() {
