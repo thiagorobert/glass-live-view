@@ -31,6 +31,7 @@ import java.util.concurrent.TimeUnit;
  *   ... --es cmd button-on --es allow 192.168.1.10 --ei call 8091 [--es token T] [the other options above]
  *   ... --es cmd button-off
  *   ... --es cmd press       does what holding the button does (for tests)
+ *   ... --es cmd wifi-sleep [--ei policy 0|1|2]   says, or sets, whether the Wi-Fi stays on while the Glass sleeps (WifiSleep)
  * On a hold, the app starts and calls the first listed computer that answers on port 'call'; that computer then connects.
  */
 public class MainActivity extends Activity implements Streamer.Ui {
@@ -101,6 +102,7 @@ public class MainActivity extends Activity implements Streamer.Ui {
                 message("button is off", "holding the camera button records a video again");
                 return;
             }
+            if ("wifi-sleep".equals(cmd)) { message("Wi-Fi in sleep", WifiSleep.apply(this, i)); return; }
             if ("press".equals(cmd)) {                         // the same way in as a real hold, for this app only
                 long t = android.os.SystemClock.uptimeMillis();
                 sendOrderedBroadcast(new Intent(Intent.ACTION_CAMERA_BUTTON).setClass(this, ButtonReceiver.class).putExtra(Intent.EXTRA_KEY_EVENT,
@@ -205,7 +207,8 @@ public class MainActivity extends Activity implements Streamer.Ui {
             title.setText(streamer.idleText());
         }
         int left = streamer.secondsLeft();
-        String err = streamer.recentError();
+        String err = streamer.recentError(), idle = live == null ? streamer.idleDetail() : null;
+        if (idle != null) { detail.setText(idle); return; }
         detail.setText((err != null ? err + "\n" : live == null ? "camera and microphone are off\n" : "")
                 + "stops in " + left / 60 + ":" + (left % 60 < 10 ? "0" : "") + left % 60);
     }

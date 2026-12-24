@@ -5,8 +5,8 @@
      The receiver starts it too, when the Glass's camera button is held and that was switched on (see ButtonReceiver). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="local.glasscam"
-    android:versionCode="2"
-    android:versionName="1.1">
+    android:versionCode="3"
+    android:versionName="1.2">
 
     <uses-sdk android:minSdkVersion="15" android:targetSdkVersion="19" />
 
@@ -15,6 +15,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- only for "Keep Wi-Fi on during sleep" (WifiSleep) -->
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
 
     <uses-feature android:name="android.hardware.camera" />
     <uses-feature android:name="android.hardware.microphone" />

@@ -14,6 +14,8 @@ import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
 import android.media.ToneGenerator;
+import android.net.wifi.SupplicantState;
+import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
 import android.os.Build;
@@ -61,6 +63,8 @@ import java.util.concurrent.TimeUnit;
  * full video size; ?quality=N), /audio.wav (16 kHz mono s16le; ?secs=N for a clip, ?src=voice, ?beep=1), /play?rate=N
  * (plays the 16-bit mono samples that follow the request on the Glass's speaker), /status (JSON), /time, /stop.
  *
+ * A Glass that was asleep may still be without Wi-Fi: it waits up to WIFI_MS for it before anything else.
+ *
  * Started from the Glass's camera button (Options.callPort set), it calls the listed computers on that port and waits for one
  * to connect; it stops when none answers, and when the computer that did has gone. The call and its answer are one line each:
  *   GLASS 1 <token> start <serial number>   ->   OK
@@ -72,7 +76,7 @@ import java.util.concurrent.TimeUnit;
  */
 class Streamer {
     static final String TAG = "glasscam";
-    static final String VERSION = "1.1";
+    static final String VERSION = "1.2";
 
     interface Ui {
         boolean showLive();         // put liveText() on the display now; false = the screen isn't showing
@@ -157,7 +161,9 @@ class Streamer {
     }
 
     /** What the display says while nothing is in use. */
-    String idleText() { return opt.callPort == 0 ? "ready" : answeredBy == null ? "calling..." : "connecting..."; }
+    String idleText() { return waitingForWifi ? "connecting..." : opt.callPort == 0 ? "ready" : answeredBy == null ? "calling..." : "starting..."; }
+    /** The small line under it, or null for the usual one. */
+    String idleDetail() { return waitingForWifi ? "waiting for Wi-Fi, " + Math.max(0, (WIFI_MS - (SystemClock.elapsedRealtime() - startMs)) / 1000) + " s left" : null; }
 
     // ------------------------------------------------------------------ health
     private static int readInt(String path) {
@@ -205,8 +211,9 @@ class Streamer {
         if (t >= opt.maxTempC) return "too warm: " + t + " C (limit " + opt.maxTempC + ")";
         if (batteryAtStart < opt.minBattery) return "battery at " + batteryAtStart + " % (needs " + opt.minBattery + ")";
         WifiManager wm = (WifiManager) ctx.getSystemService(Context.WIFI_SERVICE);
-        if (opt.callPort == 0 && wifiAddress(wm) == 0) return "no Wi-Fi";
-        // full-high-perf turns off the Wi-Fi power saving that otherwise adds seconds of delay
+        if (!wm.isWifiEnabled()) return "Wi-Fi is switched off on this Glass";
+        // full-high-perf turns off the Wi-Fi power saving that otherwise adds seconds of delay. Holding it also makes Android
+        // turn the Wi-Fi back on after a sleep, and keeps it on while this runs.
         wifi = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, TAG);
         wifi.setReferenceCounted(false);
         wifi.acquire();
@@ -218,7 +225,26 @@ class Streamer {
         return null;
     }
 
-    private static int wifiAddress(WifiManager wm) { return wm.getConnectionInfo() == null ? 0 : wm.getConnectionInfo().getIpAddress(); }
+    /** Our address, or 0 while the Wi-Fi is not connected (just after a sleep the old address can still be listed). */
+    private static int wifiAddress(WifiManager wm) {
+        WifiInfo w = wm.getConnectionInfo();
+        return w == null || w.getSupplicantState() != SupplicantState.COMPLETED ? 0 : w.getIpAddress();
+    }
+    private static final int WIFI_MS = 45000;
+    private volatile boolean waitingForWifi = false;
+
+    /** Waits for the Wi-Fi that a sleeping Glass had off, and says so on the display. 0 = it did not come in time, or stopped. */
+    private int awaitWifi(WifiManager wm) {
+        int ip = wifiAddress(wm);
+        if (ip != 0) return ip;
+        waitingForWifi = true;
+        ui.changed();
+        while (ip == 0 && running && SystemClock.elapsedRealtime() - startMs < WIFI_MS) { SystemClock.sleep(100); ip = wifiAddress(wm); }
+        waitingForWifi = false;
+        ui.changed();
+        log((ip == 0 ? "no Wi-Fi after " : "Wi-Fi back after ") + (SystemClock.elapsedRealtime() - startMs) + " ms");
+        return ip;
+    }
 
     void stop(String why) {
         synchronized (lifeLock) {
@@ -241,9 +267,8 @@ class Streamer {
         camThread.start();
         camHandler = new Handler(camThread.getLooper());
         try {
-            int ip = wifiAddress(wm);
-            for (int i = 0; ip == 0 && running && i < 75; i++) { SystemClock.sleep(200); ip = wifiAddress(wm); }    // a Glass just woken up
-            if (ip == 0) { stop("no Wi-Fi"); return; }
+            int ip = awaitWifi(wm);
+            if (ip == 0) { stop("no Wi-Fi: is the Glass at home?"); return; }
             byte[] a = { (byte) ip, (byte) (ip >> 8), (byte) (ip >> 16), (byte) (ip >> 24) };
             server = new ServerSocket();
             server.setReuseAddress(true);

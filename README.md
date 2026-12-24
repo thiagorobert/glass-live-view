@@ -49,6 +49,7 @@ Then:
 - **A quick press** still takes the normal photo. The Glass itself decides what a hold is; the Android 4.0.4 unit counts from about a quarter of a second.
 - It replaces the Glass's own "hold to record a video". `--es cmd button-off` gives that back.
 - Nothing runs while you don't use it: Android wakes the app when the button is held.
+- If the Glass was asleep with its Wi-Fi off, the display says "connecting..." until the Wi-Fi is back, for at most 45 seconds. Then it calls. While the app runs, the Wi-Fi stays on.
 
 The call is one line of text over TCP, and your program answers `OK`:
 ```
@@ -65,6 +66,23 @@ For tests, `--es cmd press` does the same as a hold. With `--ez pattern true` in
 
 The button start was tested on Android 4.0.4 with `press` and the test picture. The physical button and Android 4.4.4 are not tested yet.
 
+## Longer battery: Wi-Fi off while the Glass sleeps
+Android can turn the Wi-Fi off some time after the display goes dark, and on again with the display. Android 4.0 on the Glass has no screen or command for that setting, so the app can change it:
+```bash
+adb shell am start -n local.glasscam/.MainActivity --es cmd wifi-sleep --ei policy 1
+```
+| policy | Wi-Fi while the Glass sleeps |
+|---|---|
+| 2 | always on (what the Glass does if nobody changed it) |
+| 1 | off, but on while charging |
+| 0 | off, also while charging |
+
+Without `--ei policy` it only says what is set. The answer is on the display and in `adb logcat -s glasscam`.
+- It is Android's own setting (`wifi_sleep_policy`). The delay is Android's `wifi_idle_ms`, 15 minutes unless changed (an app can't change that one), plus 2 minutes fixed in Android 4.0.
+- While the Wi-Fi is off, the Glass can't be reached from the computer: tap it first. Holding the camera button works from sleep too (tested with `press`, not yet with the physical button).
+- From Android 4.2 on, use `adb shell settings put global wifi_sleep_policy N` instead.
+- **Close `adb connect` links you don't use** (`adb disconnect ADDRESS`). An open one sends the Glass a packet every second and keeps it from sleeping, whatever this setting says.
+
 ## Build
 `./build.sh` uses `javac` and three pieces of Google's SDK; its first lines say which and where to put them. It makes a signing key on the first run.
 Keep that key: an update signed with another key can't be installed over the app.
@@ -73,3 +91,5 @@ Keep that key: an update signed with another key can't be installed over the app
 On Android 4.4.4 over Wi-Fi: 15 frames/s at 640x360, 24 ms typical delay from the app to the computer, about 40 minutes of live video on one charge (estimate from a 2-minute run).
 
 On Android 4.0.4, version 1.1, started with `press` and the test picture: the call reached the computer after 80 ms and the first picture came 0.8 to 0.9 s after that; 14.5 to 15 frames/s.
+
+The same with version 1.2, on Android 4.0.4 and on the cable: first picture 1.1 s after `press` with the Wi-Fi on, 3.3 to 3.6 s from sleep with the Wi-Fi off (4 runs; about 2.5 s of it is the Wi-Fi coming back).
