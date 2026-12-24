@@ -11,6 +11,7 @@ import android.hardware.Camera;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioRecord;
+import android.media.AudioTrack;
 import android.media.MediaRecorder;
 import android.media.ToneGenerator;
 import android.net.wifi.WifiManager;
@@ -56,12 +57,22 @@ import java.util.concurrent.TimeUnit;
  * Only the addresses in Options.allow may connect, and it writes no files.
  *
  * Endpoints: /video.mjpeg (multipart MJPEG, X-Timestamp = device ms at frame arrival), /snap.jpg
- * (full-size still; ?size=preview for a preview frame), /audio.wav (16 kHz mono s16le; ?secs=N for a clip, ?src=voice,
- * ?beep=1), /status (JSON), /time, /stop.
+ * (full-size still; ?size=preview for a preview frame), /frame.jpg (the next frame of the running video at the camera's
+ * full video size; ?quality=N), /audio.wav (16 kHz mono s16le; ?secs=N for a clip, ?src=voice, ?beep=1), /play?rate=N
+ * (plays the 16-bit mono samples that follow the request on the Glass's speaker), /status (JSON), /time, /stop.
+ *
+ * Started from the Glass's camera button (Options.callPort set), it calls the listed computers on that port and waits for one
+ * to connect; it stops when none answers, and when the computer that did has gone. The call and its answer are one line each:
+ *   GLASS 1 <token> start <serial number>   ->   OK
+ *   GLASS 1 <token> stop <reason>           ->   OK
+ *
+ * With hd, the camera runs at 1280x720 and the video is scaled down here to its usual size, so /frame.jpg can give a picture
+ * with four times the detail while the video runs. With pattern, neither the camera nor the microphone is used: a moving
+ * test picture and a soft tone take their place.
  */
 class Streamer {
     static final String TAG = "glasscam";
-    static final String VERSION = "1.0";
+    static final String VERSION = "1.1";
 
     interface Ui {
         boolean showLive();         // put liveText() on the display now; false = the screen isn't showing
@@ -73,6 +84,9 @@ class Streamer {
     static class Options {
         Set<String> allow = new HashSet<String>();
         int port = 8090, timeoutSec = 300, w = 640, h = 360, fps = 15, quality = 60, maxTempC = 60, minBattery = 20;
+        int callPort = 0;               // set = started from the camera button: call the computer on this port
+        String token = "-";
+        boolean hd = false, pattern = false;
 
         static Options from(Intent i) {
             Options o = new Options();
@@ -85,6 +99,11 @@ class Streamer {
             o.quality = range("quality", i.getIntExtra("quality", o.quality), 10, 95);
             o.maxTempC = range("maxtemp", i.getIntExtra("maxtemp", o.maxTempC), 20, 60);          // can only be made stricter
             o.minBattery = range("minbattery", i.getIntExtra("minbattery", o.minBattery), 20, 100);
+            if (i.hasExtra("call")) o.callPort = range("call", i.getIntExtra("call", 0), 1024, 65535);
+            String tk = i.getStringExtra("token");
+            if (tk != null) { if (!tk.matches("[0-9A-Za-z]{1,64}")) throw new IllegalArgumentException("bad token"); o.token = tk; }
+            o.hd = i.getBooleanExtra("hd", false);
+            o.pattern = i.getBooleanExtra("pattern", false);
             String size = i.getStringExtra("size");
             if (size != null) {
                 String[] p = size.split("x");
@@ -133,8 +152,12 @@ class Streamer {
     /** What is in use right now, or null. */
     String liveText() {
         boolean c = camLive, m = micLive;
+        if (opt.pattern) return c || m ? "TEST PICTURE" : null;
         return c && m ? "LIVE: camera + microphone" : c ? "LIVE: camera" : m ? "LIVE: microphone" : null;
     }
+
+    /** What the display says while nothing is in use. */
+    String idleText() { return opt.callPort == 0 ? "ready" : answeredBy == null ? "calling..." : "connecting..."; }
 
     // ------------------------------------------------------------------ health
     private static int readInt(String path) {
@@ -182,8 +205,7 @@ class Streamer {
         if (t >= opt.maxTempC) return "too warm: " + t + " C (limit " + opt.maxTempC + ")";
         if (batteryAtStart < opt.minBattery) return "battery at " + batteryAtStart + " % (needs " + opt.minBattery + ")";
         WifiManager wm = (WifiManager) ctx.getSystemService(Context.WIFI_SERVICE);
-        final int ip = wm.getConnectionInfo() == null ? 0 : wm.getConnectionInfo().getIpAddress();
-        if (ip == 0) return "no Wi-Fi";
+        if (opt.callPort == 0 && wifiAddress(wm) == 0) return "no Wi-Fi";
         // full-high-perf turns off the Wi-Fi power saving that otherwise adds seconds of delay
         wifi = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, TAG);
         wifi.setReferenceCounted(false);
@@ -191,9 +213,12 @@ class Streamer {
         wake = ((PowerManager) ctx.getSystemService(Context.POWER_SERVICE)).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, TAG);
         wake.setReferenceCounted(false);
         wake.acquire((opt.timeoutSec + 15) * 1000L);   // lapses by itself
-        new Thread("server") { public void run() { serve(ip); } }.start();
+        final WifiManager w = wm;
+        new Thread("server") { public void run() { serve(w); } }.start();
         return null;
     }
+
+    private static int wifiAddress(WifiManager wm) { return wm.getConnectionInfo() == null ? 0 : wm.getConnectionInfo().getIpAddress(); }
 
     void stop(String why) {
         synchronized (lifeLock) {
@@ -211,11 +236,14 @@ class Streamer {
         try { return stoppedLatch.await(ms, TimeUnit.MILLISECONDS); } catch (InterruptedException e) { return false; }
     }
 
-    private void serve(int ip) {
+    private void serve(WifiManager wm) {
         camThread = new HandlerThread("cam");
         camThread.start();
         camHandler = new Handler(camThread.getLooper());
         try {
+            int ip = wifiAddress(wm);
+            for (int i = 0; ip == 0 && running && i < 75; i++) { SystemClock.sleep(200); ip = wifiAddress(wm); }    // a Glass just woken up
+            if (ip == 0) { stop("no Wi-Fi"); return; }
             byte[] a = { (byte) ip, (byte) (ip >> 8), (byte) (ip >> 16), (byte) (ip >> 24) };
             server = new ServerSocket();
             server.setReuseAddress(true);
@@ -225,6 +253,7 @@ class Streamer {
                     + opt.h + " <=" + opt.fps + " fps q" + opt.quality + ", " + tempC() + " C, battery " + batteryAtStart + " %");
             thread("encoder", new Runnable() { public void run() { encoderLoop(); } });
             thread("watchdog", new Runnable() { public void run() { watchdog(); } });
+            if (opt.callPort != 0) thread("call", new Runnable() { public void run() { callStart(); } });
             while (running) {
                 final Socket s;
                 try { s = server.accept(); } catch (SocketTimeoutException e) { continue; }
@@ -244,6 +273,49 @@ class Streamer {
         t.start();
     }
 
+    // ------------------------------------------------------------------ calling the computer (button start)
+    private volatile String answeredBy;             // the computer that took the call
+    private volatile long idleSince = SystemClock.elapsedRealtime();
+    private static final int CALL_MS = 20000, CONNECT_MS = 15000, GONE_MS = 4000;
+
+    private boolean call(String ip, String what, int ms) {
+        Socket c = new Socket();
+        try {
+            c.connect(new InetSocketAddress(InetAddress.getByName(ip), opt.callPort), ms);
+            c.setSoTimeout(ms);
+            c.getOutputStream().write(("GLASS 1 " + opt.token + " " + what.replace('\n', ' ') + "\n").getBytes("UTF-8"));
+            return "OK".equals(readLine(c.getInputStream()));
+        } catch (IOException e) {
+            return false;
+        } finally {
+            try { c.close(); } catch (IOException e) { }
+        }
+    }
+
+    private void callStart() {
+        long end = SystemClock.elapsedRealtime() + CALL_MS;
+        while (running && SystemClock.elapsedRealtime() < end) {
+            for (String ip : opt.allow) if (running && call(ip, "start " + Build.SERIAL, 2500)) {
+                log("the computer took the call after " + (SystemClock.elapsedRealtime() - startMs) + " ms");
+                idleSince = SystemClock.elapsedRealtime();
+                answeredBy = ip;
+                ui.changed();
+                return;
+            }
+            SystemClock.sleep(300);
+        }
+        if (running) stop("the computer does not answer");
+    }
+
+    /** Started from the button, it lives only as long as the computer uses it. */
+    private void checkComputer(long now) {
+        if (opt.callPort == 0 || answeredBy == null) return;
+        if (videoClients > 0 || audioClientsN > 0) { idleSince = 0; everUsed = true; return; }
+        if (idleSince == 0) idleSince = now;
+        if (now - idleSince > (everUsed ? GONE_MS : CONNECT_MS)) stop(everUsed ? "the computer closed the view" : "the computer did not connect");
+    }
+    private boolean everUsed = false;
+
     private void shutdown() {
         log("stopping: " + stopReason);
         if (server != null) try { server.close(); } catch (IOException e) { }
@@ -253,6 +325,7 @@ class Streamer {
         synchronized (audioLock) { at = audioThread; }
         if (at != null) try { at.join(3000); } catch (InterruptedException e) { }
         camThread.quit();
+        if (answeredBy != null) call(answeredBy, "stop " + stopReason, 1500);
         if (wifi != null) wifi.release();
         if (wake != null && wake.isHeld()) wake.release();
         boolean clean = !camLive && !micLive;
@@ -277,6 +350,7 @@ class Streamer {
             else if (t >= opt.maxTempC) stop("too hot: " + t + " C");
             else if (est < opt.minBattery) stop("battery low: " + est + " %");
             else if (gauge < 5) stop("battery gauge reads " + gauge + " %");
+            checkComputer(now);
             // a client that stopped reading (its computer went away) must not keep the camera or microphone on
             synchronized (clients) { for (Client c : clients) c.dropIfStuck(now); }
             if (now - lastLog >= 10000) {
@@ -299,6 +373,9 @@ class Streamer {
     private volatile String camBroken;
     private volatile boolean previewing = false;
     private int frameW, frameH, bufSize;
+    private volatile int outW, outH;               // the video's size: the frame's, or half of it with hd
+    private volatile boolean hdFailed = false;     // the camera gave no pictures at the large size: use the usual one
+    private volatile String camSizes = "";
     private volatile String camInfo = "";
 
     private final Object jpegLock = new Object();  // latest encoded frame
@@ -335,8 +412,8 @@ class Streamer {
     /** The stock camera app may still hold the camera for a moment after its screen is left: three tries, then say so. */
     private Camera openOnce() throws CaptureException {
         RuntimeException last = null;
-        for (int i = 0; i < 3 && running; i++) {
-            if (i > 0) SystemClock.sleep(700);
+        for (int i = 0; i < (opt.callPort == 0 ? 3 : 8) && running; i++) {     // pressing the button makes the stock app hold it for 2 s
+            if (i > 0) SystemClock.sleep(opt.callPort == 0 ? 700 : 400);
             try {
                 Camera c = Camera.open();
                 if (c == null) throw new CaptureException("no camera found");
@@ -349,13 +426,22 @@ class Streamer {
 
     private void openCamera() throws IOException {
         onCam(new CamCall() { public void run() throws Exception {
-            if (camera != null && camBroken == null) return;
+            if ((camera != null || opt.pattern && previewing) && camBroken == null) return;
             if (camera != null) releaseOnCam();
             if (!running) throw new CaptureException("the server is stopping");
             camLive = true;
             camBroken = null;
             if (!ui.showLive()) { camLive = false; ui.changed(); throw new CaptureException("refused: the LIVE sign can't be shown (the app is not on the display)"); }
             Camera c = null;
+            if (opt.pattern) {
+                frameW = opt.hd ? 1280 : opt.w; frameH = opt.hd ? 720 : opt.h;
+                setOut();
+                bufSize = frameW * frameH * 3 / 2;
+                previewing = true;
+                patternPreview();
+                camInfo = "test picture " + frameW + "x" + frameH;
+                return;
+            }
             try {
                 c = openOnce();
                 camera = c;
@@ -363,7 +449,11 @@ class Streamer {
                     if (cam == camera) { camBroken = "the camera stopped (error " + e + ")"; error(camBroken); synchronized (jpegLock) { jpegLock.notifyAll(); } }
                 }});
                 Camera.Parameters p = c.getParameters();
-                Camera.Size ps = nearest(p.getSupportedPreviewSizes(), opt.w, opt.h);
+                StringBuilder sb = new StringBuilder();
+                for (Camera.Size s : p.getSupportedPreviewSizes()) sb.append(s.width).append('x').append(s.height).append(' ');
+                camSizes = sb.toString().trim();
+                boolean big = opt.hd && !hdFailed;
+                Camera.Size ps = nearest(p.getSupportedPreviewSizes(), big ? 1280 : opt.w, big ? 720 : opt.h);
                 p.setPreviewSize(ps.width, ps.height);
                 p.setPreviewFormat(ImageFormat.NV21);
                 int[] r = fpsRange(p.getSupportedPreviewFpsRange());
@@ -376,6 +466,7 @@ class Streamer {
                 if (fm != null && fm.contains(Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO)) p.setFocusMode(Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO);
                 c.setParameters(p);
                 frameW = ps.width; frameH = ps.height;
+                setOut();
                 bufSize = frameW * frameH * ImageFormat.getBitsPerPixel(ImageFormat.NV21) / 8;
                 surface = new SurfaceTexture(10);
                 c.setPreviewTexture(surface);
@@ -389,6 +480,51 @@ class Streamer {
                 throw new CaptureException("camera error: " + t);
             }
         }}, 15000);
+    }
+
+    private void setOut() {
+        boolean half = frameW == 2 * opt.w && frameH == 2 * opt.h;
+        outW = half ? opt.w : frameW; outH = half ? opt.h : frameH;
+    }
+
+    /** NV21 at half the width and height: each pixel the mean of two diagonal neighbours (cheap, and calmer than dropping three of four). */
+    private static void halve(byte[] in, int w, int h, byte[] out) {
+        int o = 0, hw = w / 2;
+        for (int y = 0; y < h; y += 2) {
+            int a = y * w, b = a + w + 1;
+            for (int x = 0; x < hw; x++, a += 2, b += 2) out[o++] = (byte) (((in[a] & 255) + (in[b] & 255)) >> 1);
+        }
+        int uv = w * h;
+        for (int y = 0; y < h / 2; y += 2) {
+            int a = uv + y * w;
+            for (int x = 0; x < hw; x += 2, a += 4) { out[o++] = in[a]; out[o++] = in[a + 1]; }
+        }
+    }
+
+    /** The test picture: a moving bar on a grid of fine lines, at the video's rate. */
+    private void patternPreview() {
+        final int w = frameW, h = frameH;
+        final byte[][] bufs = new byte[3][];
+        for (int i = 0; i < 3; i++) {
+            byte[] b = bufs[i] = new byte[bufSize];
+            for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) b[y * w + x] = (byte) (x % 40 < 2 || y % 40 < 2 ? 30 : 90 + x * 120 / w);
+            for (int k = w * h; k < bufSize; k++) b[k] = (byte) (k % 2 == 0 ? 110 : 150);
+        }
+        thread("pattern", new Runnable() { public void run() {
+            int[] last = { -1, -1, -1 };
+            for (int n = 0; previewing && running; n++) {
+                byte[] b = bufs[n % 3];
+                int x0 = n * 16 % (w - 32), old = last[n % 3];
+                for (int y = h / 4; y < h / 2; y++) for (int x = 0; x < 32; x++) {
+                    if (old >= 0) b[y * w + old + x] = (byte) 90;
+                    b[y * w + x0 + x] = (byte) 235;
+                }
+                last[n % 3] = x0;
+                framesIn++;
+                synchronized (yuvLock) { pendingYuv = b; pendingTs = System.currentTimeMillis(); pendingCam = null; yuvLock.notifyAll(); }
+                SystemClock.sleep(1000 / opt.fps);
+            }
+        }});
     }
 
     /** API 19 Glass gives a garbled preview unless a fixed 30 fps range is set; elsewhere the smallest range that reaches the cap. */
@@ -443,7 +579,7 @@ class Streamer {
         try {
             onCam(new CamCall() { public void run() {
                 synchronized (camLock) { if (running && camUsers > 0) return; }
-                if (camera != null) releaseOnCam();
+                if (camera != null || opt.pattern && previewing) releaseOnCam();
             }}, 8000);
         } catch (IOException e) { error(e.getMessage()); }
     }
@@ -462,6 +598,7 @@ class Streamer {
     private void encoderLoop() {
         long lastEnc = 0;
         ByteArrayOutputStream bo = new ByteArrayOutputStream(64 * 1024);
+        byte[] small = null;
         while (running) {
             final byte[] data; long ts; final Camera cam;
             synchronized (yuvLock) {
@@ -472,21 +609,40 @@ class Streamer {
             long now = SystemClock.elapsedRealtime();
             if (now - lastEnc >= 750 / opt.fps) {     // 0.75 of the frame interval: tolerate jitter
                 try {
+                    byte[] src = data;
+                    int w = frameW, h = frameH, bigQ = bigWanted;
+                    if (outW != w) {
+                        if (small == null || small.length != outW * outH * 3 / 2) small = new byte[outW * outH * 3 / 2];
+                        halve(data, w, h, small);
+                        src = small;
+                    }
                     bo.reset();
-                    new YuvImage(data, ImageFormat.NV21, frameW, frameH, null).compressToJpeg(new Rect(0, 0, frameW, frameH), opt.quality, bo);
+                    new YuvImage(src, ImageFormat.NV21, outW, outH, null).compressToJpeg(new Rect(0, 0, outW, outH), opt.quality, bo);
                     byte[] j = bo.toByteArray();
                     synchronized (jpegLock) { latestJpeg = j; latestSeq++; latestTs = ts; jpegLock.notifyAll(); }
                     framesOut++;
                     lastEnc = now;
+                    encMs += SystemClock.elapsedRealtime() - now;
+                    if (bigQ > 0) {
+                        bo.reset();
+                        new YuvImage(data, ImageFormat.NV21, w, h, null).compressToJpeg(new Rect(0, 0, w, h), bigQ, bo);
+                        synchronized (jpegLock) { bigJpeg = bo.toByteArray(); bigTs = ts; bigWanted = 0; bigSeq++; jpegLock.notifyAll(); }
+                    }
                 } catch (RuntimeException e) { log("encode: " + e); }
             }
             camHandler.post(new Runnable() { public void run() {
-                if (previewing && cam == camera && data.length == bufSize) cam.addCallbackBuffer(data);
+                if (previewing && cam != null && cam == camera && data.length == bufSize) cam.addCallbackBuffer(data);
             }});
         }
     }
 
+    private volatile int bigWanted = 0;            // quality of the full-size frame someone waits for; 0 = nobody does
+    private byte[] bigJpeg;                        // guarded by jpegLock, as are the next two
+    private long bigSeq = 0, bigTs = 0;
+    private volatile long encMs = 0;
+
     private byte[] takePicture() throws IOException {
+        if (opt.pattern) synchronized (jpegLock) { return latestJpeg; }
         final byte[][] out = new byte[1][];
         final CountDownLatch done = new CountDownLatch(1);
         onCam(new CamCall() { public void run() throws Exception {
@@ -543,6 +699,7 @@ class Streamer {
         micLive = true;
         try {
             if (!ui.showLive()) throw new CaptureException("refused: the LIVE sign can't be shown (the app is not on the display)");
+            if (opt.pattern) { patternAudio(); return; }
             int min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
             ar = new AudioRecord(src, RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(min, RATE * 2));
             if (ar.getState() != AudioRecord.STATE_INITIALIZED) throw new CaptureException("microphone busy or not available");
@@ -581,6 +738,21 @@ class Streamer {
         }
     }
 
+    private void patternAudio() {
+        long next = SystemClock.elapsedRealtime();
+        for (int n = 0; running; n += CHUNK / 2) {
+            byte[] b = new byte[CHUNK];
+            for (int k = 0; k < CHUNK / 2; k++) le(b, 2 * k, Math.round(300 * Math.sin(2 * Math.PI * 440 * (n + k) / RATE)), 2);
+            audioChunks++;
+            synchronized (audioLock) {
+                if (audioClients.isEmpty()) return;
+                for (ArrayBlockingQueue<Chunk> q : audioClients) q.offer(new Chunk(b, System.currentTimeMillis()));
+            }
+            next += 20;
+            SystemClock.sleep(Math.max(0, next - SystemClock.elapsedRealtime()));
+        }
+    }
+
     /** n short beeps on the Glass's speaker: the wearer hears when listening starts (1) and ends (2). */
     private void beep(int n) {
         ToneGenerator tg = null;
@@ -615,6 +787,8 @@ class Streamer {
                 .put("showing", ui.showing()).put("display", liveText() == null ? "ready" : liveText())
                 .put("video_clients", videoClients).put("audio_clients", audioClientsN)
                 .put("frames_in", framesIn).put("frames_out", framesOut).put("audio_chunks", audioChunks)
+                .put("serial", Build.SERIAL).put("button", opt.callPort != 0).put("test_picture", opt.pattern)
+                .put("frame_size", frameW + "x" + frameH).put("camera_sizes", camSizes).put("encode_ms_total", encMs)
                 .put("size", opt.w + "x" + opt.h).put("fps_cap", opt.fps).put("quality", opt.quality).put("camera_info", camInfo)
                 .put("temp_c", Double.isNaN(t) ? -1 : t).put("battery", b).put("current_ma", currentMa())
                 .put("last_error", lastError == null ? "" : lastError).put("device_ms", System.currentTimeMillis());
@@ -672,8 +846,10 @@ class Streamer {
                 else if (path.equals("/stop")) { text("200 OK", "{\"stopping\":true}"); Streamer.this.stop("asked to stop"); }
                 else if (path.equals("/video.mjpeg")) video();
                 else if (path.equals("/snap.jpg")) snap(q);
+                else if (path.equals("/frame.jpg")) frame(q);
                 else if (path.equals("/audio.wav")) audio(q);
-                else text("404 Not Found", "endpoints: /video.mjpeg /snap.jpg /audio.wav?secs=N /status /time /stop\n");
+                else if (path.equals("/play")) play(q, in);
+                else text("404 Not Found", "endpoints: /video.mjpeg /snap.jpg /frame.jpg /audio.wav?secs=N /play?rate=N /status /time /stop\n");
             } catch (CaptureException e) {
                 if (!e.getMessage().equals(lastError)) error(e.getMessage());
                 if (!headSent) try { text("503 Service Unavailable", e.getMessage() + "\n"); } catch (IOException e2) { }
@@ -703,7 +879,10 @@ class Streamer {
                         long end = SystemClock.elapsedRealtime() + 5000;
                         while (running && camBroken == null && (latestSeq == seen || latestJpeg == null)) {
                             long left = end - SystemClock.elapsedRealtime();
-                            if (left <= 0) throw new CaptureException("the camera gives no pictures");
+                            if (left <= 0) {
+                                if (opt.hd && !hdFailed && first) { hdFailed = true; log("no pictures at the large size"); throw new CaptureException("the camera gives no pictures at the large size: try again"); }
+                                throw new CaptureException("the camera gives no pictures");
+                            }
                             try { jpegLock.wait(left); } catch (InterruptedException e) { return; }
                         }
                         if (!running) break;
@@ -727,9 +906,9 @@ class Streamer {
             synchronized (snapLock) {
                 camAcquire();
                 try {
-                    // ~1.5 s of preview lets exposure and white balance settle
-                    long t0 = SystemClock.elapsedRealtime(), in0 = framesIn;
-                    while (running && SystemClock.elapsedRealtime() - t0 < 1500) SystemClock.sleep(50);
+                    // ~1.5 s of preview lets exposure and white balance settle; a camera already running has settled
+                    long t0 = SystemClock.elapsedRealtime(), in0 = framesIn, settle = videoClients > 0 ? 200 : 1500;
+                    while (running && SystemClock.elapsedRealtime() - t0 < settle) SystemClock.sleep(50);
                     if (framesIn == in0) throw new CaptureException("the camera gives no pictures");
                     if ("preview".equals(q.get("size"))) synchronized (jpegLock) { j = latestJpeg; }
                     else j = takePicture();
@@ -743,6 +922,58 @@ class Streamer {
             for (int o = 0; o < j.length; o += 16384) {      // in pieces, so that a slow transfer is not taken for a stuck one
                 writingSince = SystemClock.elapsedRealtime();
                 try { out.write(j, o, Math.min(16384, j.length - o)); } finally { writingSince = 0; }
+            }
+        }
+
+        /** The next frame at the camera's full video size. Only while the video runs: this never turns the camera on. */
+        private void frame(Map<String, String> q) throws IOException {
+            int quality = 85;
+            if (q.containsKey("quality")) try { quality = Math.max(10, Math.min(95, Integer.parseInt(q.get("quality")))); } catch (NumberFormatException e) { }
+            if (videoClients == 0) throw new CaptureException("the video is not running");
+            byte[] j; long ts;
+            synchronized (jpegLock) {
+                long seen = bigSeq, end = SystemClock.elapsedRealtime() + 3000;
+                while (running && bigSeq == seen) {
+                    bigWanted = quality;
+                    long left = end - SystemClock.elapsedRealtime();
+                    if (left <= 0) throw new CaptureException("the camera gives no pictures");
+                    try { jpegLock.wait(left); } catch (InterruptedException e) { return; }
+                }
+                if (!running) throw new CaptureException("the server is stopping");
+                j = bigJpeg; ts = bigTs;
+            }
+            head("200 OK", "image/jpeg", j.length, "X-Timestamp: " + ts + "\r\nX-Size: " + frameW + "x" + frameH + "\r\n");
+            write(j);
+        }
+
+        /** Plays the request's body, 16-bit mono samples until the computer closes its side, on the Glass's speaker. */
+        private void play(Map<String, String> q, InputStream in) throws IOException {
+            int rate = 24000;
+            if (q.containsKey("rate")) try { rate = Integer.parseInt(q.get("rate")); } catch (NumberFormatException e) { }
+            if (rate < 8000 || rate > 48000) { text("400 Bad Request", "bad rate\n"); return; }
+            int min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            AudioTrack t = new AudioTrack(AudioManager.STREAM_MUSIC, rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                    Math.max(min, rate / 2), AudioTrack.MODE_STREAM);
+            long bytes = 0;
+            try {
+                if (t.getState() != AudioTrack.STATE_INITIALIZED) throw new CaptureException("the speaker is not available");
+                t.play();
+                byte[] b = new byte[4096];
+                int have = 0;
+                for (int n; running && (n = in.read(b, have, b.length - have)) >= 0; ) {
+                    have += n;
+                    int whole = have & ~1;
+                    if (whole > 0) t.write(b, 0, whole);
+                    if (have > whole) b[0] = b[whole];
+                    have -= whole;
+                    bytes += whole;
+                }
+                t.write(new byte[rate / 5 * 2], 0, rate / 5 * 2);     // push the last words out of a buffer that is not full
+                long end = SystemClock.elapsedRealtime() + 1500, frames = bytes / 2;
+                while (running && (t.getPlaybackHeadPosition() & 0xFFFFFFFFL) < frames && SystemClock.elapsedRealtime() < end) SystemClock.sleep(20);
+                text("200 OK", "played " + bytes / 2 * 1000 / rate + " ms\n");
+            } finally {
+                t.release();
             }
         }
 

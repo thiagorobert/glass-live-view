@@ -1,11 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- local.glasscam: live camera and sound from Google Glass to one computer on the home network.
-     One activity; no service, no receiver, no provider, so nothing starts at boot or in the background.
-     android:permission=DUMP on the activity: only the adb shell (or the system) can start it, not another app. -->
+     One activity and one receiver; no service and no provider, so nothing runs in the background or starts at boot.
+     android:permission=DUMP on the activity: only the adb shell (or the system) can start it, not another app.
+     The receiver starts it too, when the Glass's camera button is held and that was switched on (see ButtonReceiver). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="local.glasscam"
-    android:versionCode="1"
-    android:versionName="1.0">
+    android:versionCode="2"
+    android:versionName="1.1">
 
     <uses-sdk android:minSdkVersion="15" android:targetSdkVersion="19" />
 
@@ -30,5 +31,12 @@
             android:excludeFromRecents="true"
             android:screenOrientation="landscape"
             android:configChanges="orientation|keyboard|keyboardHidden|screenSize" />
+        <!-- 1000 = ahead of the stock app, which has no priority. The sender is whichever app is on the display, so this can't
+             ask for a permission: another app on the Glass could fake a hold, but only start the view for the listed computer. -->
+        <receiver android:name=".ButtonReceiver" android:exported="true">
+            <intent-filter android:priority="1000">
+                <action android:name="android.intent.action.CAMERA_BUTTON" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

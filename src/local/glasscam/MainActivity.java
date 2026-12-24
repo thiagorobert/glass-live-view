@@ -24,7 +24,14 @@ import java.util.concurrent.TimeUnit;
  *
  *   am start -n local.glasscam/.MainActivity --es allow 192.168.1.10 [--ei timeout 300] [--ei port 8090]
  *            [--es size 640x360] [--ei fps 15] [--ei quality 60] [--ei maxtemp 60] [--ei minbattery 20]
+ *            [--ez hd true] [--ez pattern true]
  *   am start -n local.glasscam/.MainActivity --es cmd stop
+ *
+ * Starting from the Glass, by holding its camera button (ButtonReceiver):
+ *   ... --es cmd button-on --es allow 192.168.1.10 --ei call 8091 [--es token T] [the other options above]
+ *   ... --es cmd button-off
+ *   ... --es cmd press       does what holding the button does (for tests)
+ * On a hold, the app starts and calls the first listed computer that answers on port 'call'; that computer then connects.
  */
 public class MainActivity extends Activity implements Streamer.Ui {
     static final String TAG = "glasscam";
@@ -35,6 +42,7 @@ public class MainActivity extends Activity implements Streamer.Ui {
     private Streamer streamer;
     private volatile boolean visible = false;
     private boolean ended = false;
+    private boolean pressing = false;       // the camera button went down while this screen had it
 
     private final Runnable leftScreen = new Runnable() { public void run() {
         if (!visible) end("the app's screen was left or the display went off");
@@ -64,34 +72,60 @@ public class MainActivity extends Activity implements Streamer.Ui {
         l.addView(title);
         l.addView(detail);
         setContentView(l);
-        Intent i = getIntent();
-        if (b != null || "stop".equals(i.getStringExtra("cmd"))) {   // a stop with nothing running, or a re-created screen
-            ended = true;
-            finish();
-            return;
-        }
-        Streamer.Options o;
+        if (b != null) { ended = true; finish(); return; }     // a re-created screen
+        begin(getIntent());
+    }
+
+    @Override protected void onNewIntent(Intent i) {
+        super.onNewIntent(i);
+        if (ended) { main.removeCallbacksAndMessages(null); begin(i); return; }      // the last message is still showing
+        String cmd = i.getStringExtra("cmd");
+        if ("stop".equals(cmd)) end("asked to stop (am start)");
+        else if ("button".equals(cmd) || "press".equals(cmd)) end("camera button held again");
+        // any other start while running changes nothing: stop first, then start with the new options
+    }
+
+    private void begin(Intent i) {
+        String cmd = i.getStringExtra("cmd");
+        ended = true;
+        streamer = null;
+        if ("stop".equals(cmd)) { finish(); return; }          // nothing running
         try {
-            o = Streamer.Options.from(i);
+            if ("button-on".equals(cmd)) {
+                ButtonSetup.on(this, i);
+                message("button is on", "hold the camera button to start the live view");
+                return;
+            }
+            if ("button-off".equals(cmd)) {
+                ButtonSetup.off(this);
+                message("button is off", "holding the camera button records a video again");
+                return;
+            }
+            if ("press".equals(cmd)) {                         // the same way in as a real hold, for this app only
+                long t = android.os.SystemClock.uptimeMillis();
+                sendOrderedBroadcast(new Intent(Intent.ACTION_CAMERA_BUTTON).setClass(this, ButtonReceiver.class).putExtra(Intent.EXTRA_KEY_EVENT,
+                        new KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_CAMERA, 1, 0, -1, 0, KeyEvent.FLAG_LONG_PRESS)), null);
+                finish();
+                return;
+            }
+            if ("button".equals(cmd)) {
+                if (!ButtonSetup.isOn(this)) { message("not started", "the button is not set up"); return; }
+                i = ButtonSetup.start(this);
+            } else i.removeExtra("call");                      // started by a computer: it needs no call
+            streamer = new Streamer(getApplicationContext(), Streamer.Options.from(i), this);
         } catch (IllegalArgumentException e) {
             message("not started", e.getMessage());
             return;
         }
-        streamer = new Streamer(getApplicationContext(), o, this);
         String refused = streamer.start();
         if (refused != null) {
             streamer = null;
             message("not started", refused);
             return;
         }
+        ended = false;
         refresh();
         main.postDelayed(tick, 1000);
-    }
-
-    @Override protected void onNewIntent(Intent i) {
-        super.onNewIntent(i);
-        if ("stop".equals(i.getStringExtra("cmd"))) end("asked to stop (am start)");
-        // any other start while running changes nothing: stop first, then start with the new options
     }
 
     @Override protected void onResume() { super.onResume(); visible = true; main.removeCallbacks(leftScreen); }
@@ -113,13 +147,33 @@ public class MainActivity extends Activity implements Streamer.Ui {
         if (streamer != null) streamer.stop("the app was closed");
     }
 
-    /** The Glass's own camera button always wins: let go of the camera, then leave the key to the system. */
+    /**
+     * Hold = stop (or start again, once stopped). Click = the Glass's normal photo: let go of the camera, then hand the
+     * click to the stock app. Which of the two it is only shows later, so the key is kept here until then. The rest of the
+     * hold that started this screen arrives as repeats without a first press, and is ignored.
+     */
     @Override public boolean onKeyDown(int code, KeyEvent e) {
-        if (code == KeyEvent.KEYCODE_CAMERA) {
-            if (streamer != null) { streamer.stop("camera button pressed"); streamer.awaitStopped(2000); }
-            return false;
+        if (code != KeyEvent.KEYCODE_CAMERA) return super.onKeyDown(code, e);
+        if (e.getRepeatCount() == 0) { pressing = true; e.startTracking(); }
+        return true;
+    }
+
+    @Override public boolean onKeyLongPress(int code, KeyEvent e) {
+        if (code != KeyEvent.KEYCODE_CAMERA) return super.onKeyLongPress(code, e);
+        pressing = false;
+        if (!ended) end("camera button held again");
+        else if (ButtonSetup.isOn(this)) { main.removeCallbacksAndMessages(null); begin(new Intent().putExtra("cmd", "button")); }
+        return true;
+    }
+
+    @Override public boolean onKeyUp(int code, KeyEvent e) {
+        if (code != KeyEvent.KEYCODE_CAMERA) return super.onKeyUp(code, e);
+        if (pressing && !e.isCanceled()) {
+            if (streamer != null) { streamer.stop("camera button pressed"); streamer.awaitStopped(3000); }
+            sendOrderedBroadcast(new Intent(Intent.ACTION_CAMERA_BUTTON).putExtra(Intent.EXTRA_KEY_EVENT, e), null);
         }
-        return super.onKeyDown(code, e);
+        pressing = false;
+        return true;
     }
 
     private void end(String why) {
@@ -148,7 +202,7 @@ public class MainActivity extends Activity implements Streamer.Ui {
         } else {
             title.setTextColor(READY);
             title.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 64);
-            title.setText("ready");
+            title.setText(streamer.idleText());
         }
         int left = streamer.secondsLeft();
         String err = streamer.recentError();
@@ -179,7 +233,8 @@ public class MainActivity extends Activity implements Streamer.Ui {
         main.post(new Runnable() { public void run() {
             if (isFinishing() || ended) { finish(); return; }
             message("stopped", why);
-            main.removeCallbacks(close);
+            if (!why.startsWith("camera button") && !why.startsWith("asked") && !why.startsWith("time is up") && !why.startsWith("the computer closed")) return;
+            main.removeCallbacks(close);        // an ordinary end: a short goodbye is enough
             main.postDelayed(close, 1500);
         }});
     }
