@@ -66,7 +66,7 @@ For tests, `--es cmd press` does the same as a hold. With `--ez pattern true` in
 
 From a dark display (version 1.3), the app lights the display and waits until its screen is in front, for at most 5 seconds; only then does it open the camera. If the screen doesn't come up, it refuses.
 
-The button start was tested on Android 4.0.4 and 4.4.4 with `press` and the test picture. The physical button is not tested yet.
+The button start was tested on Android 4.0.4 and 4.4.4 with `press` and the test picture, and on 4.4.4 also with the physical button and the camera (one view, from a dark display: first picture about 2 seconds after the hold).
 On Android 4.4.4 leave `hd` off for a smooth picture: the test picture ran at 14.6 frames/s without it and 8 to 12 with it.
 
 ## Longer battery: Wi-Fi off while the Glass sleeps
