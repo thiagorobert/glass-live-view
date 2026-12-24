@@ -1,0 +1,797 @@
+package local.glasscam;
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.graphics.ImageFormat;
+import android.graphics.Rect;
+import android.graphics.SurfaceTexture;
+import android.graphics.YuvImage;
+import android.hardware.Camera;
+import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioRecord;
+import android.media.MediaRecorder;
+import android.media.ToneGenerator;
+import android.net.wifi.WifiManager;
+import android.os.BatteryManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.PowerManager;
+import android.os.SystemClock;
+import android.util.Log;
+
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * The HTTP server, on public Android APIs only.
+ *
+ * Nothing is captured until a client asks: the camera is open only while a video/still client is connected, the
+ * microphone only while an audio client is. Before either opens, the red LIVE text must be on the display (Ui.showLive);
+ * if it can't be shown, the capture is refused. It stops on stop(), GET /stop, its timeout, heat, or low battery.
+ * Only the addresses in Options.allow may connect, and it writes no files.
+ *
+ * Endpoints: /video.mjpeg (multipart MJPEG, X-Timestamp = device ms at frame arrival), /snap.jpg
+ * (full-size still; ?size=preview for a preview frame), /audio.wav (16 kHz mono s16le; ?secs=N for a clip, ?src=voice,
+ * ?beep=1), /status (JSON), /time, /stop.
+ */
+class Streamer {
+    static final String TAG = "glasscam";
+    static final String VERSION = "1.0";
+
+    interface Ui {
+        boolean showLive();         // put liveText() on the display now; false = the screen isn't showing
+        void changed();
+        boolean showing();
+        void stopped(String why);
+    }
+
+    static class Options {
+        Set<String> allow = new HashSet<String>();
+        int port = 8090, timeoutSec = 300, w = 640, h = 360, fps = 15, quality = 60, maxTempC = 60, minBattery = 20;
+
+        static Options from(Intent i) {
+            Options o = new Options();
+            String a = i.getStringExtra("allow");
+            if (a != null) for (String s : a.split(",")) if (s.trim().length() > 0) o.allow.add(s.trim());
+            if (o.allow.isEmpty()) throw new IllegalArgumentException("no computer named in 'allow'");
+            o.port = range("port", i.getIntExtra("port", o.port), 1024, 65535);
+            o.timeoutSec = range("timeout", i.getIntExtra("timeout", o.timeoutSec), 10, 3600);
+            o.fps = range("fps", i.getIntExtra("fps", o.fps), 1, 30);
+            o.quality = range("quality", i.getIntExtra("quality", o.quality), 10, 95);
+            o.maxTempC = range("maxtemp", i.getIntExtra("maxtemp", o.maxTempC), 20, 60);          // can only be made stricter
+            o.minBattery = range("minbattery", i.getIntExtra("minbattery", o.minBattery), 20, 100);
+            String size = i.getStringExtra("size");
+            if (size != null) {
+                String[] p = size.split("x");
+                try { o.w = Integer.parseInt(p[0]); o.h = Integer.parseInt(p[1]); }
+                catch (RuntimeException e) { throw new IllegalArgumentException("bad size " + size); }
+            }
+            return o;
+        }
+        private static int range(String n, int v, int lo, int hi) {
+            if (v < lo || v > hi) throw new IllegalArgumentException(n + " must be " + lo + "-" + hi);
+            return v;
+        }
+    }
+
+    /** A capture that could not start or broke; the text goes to the client (503) and to the display. */
+    static class CaptureException extends IOException { CaptureException(String m) { super(m); } }
+
+    private final Context ctx;
+    private final Options opt;
+    private final Ui ui;
+    private final long startMs = SystemClock.elapsedRealtime();
+    private final Object lifeLock = new Object();
+    private final CountDownLatch stoppedLatch = new CountDownLatch(1);
+    private volatile boolean running = true;
+    private volatile String stopReason;
+    private volatile String lastError;
+    private volatile long lastErrorMs;
+    private ServerSocket server;
+    private PowerManager.WakeLock wake;
+    private WifiManager.WifiLock wifi;
+
+    Streamer(Context ctx, Options opt, Ui ui) { this.ctx = ctx; this.opt = opt; this.ui = ui; }
+
+    private void log(String s) { Log.i(TAG, s); }
+
+    private void error(String s) {
+        lastError = s;
+        lastErrorMs = SystemClock.elapsedRealtime();
+        Log.w(TAG, s);
+        ui.changed();
+    }
+    String recentError() { return lastError != null && SystemClock.elapsedRealtime() - lastErrorMs < 10000 ? lastError : null; }
+
+    int secondsLeft() { return (int) Math.max(0, opt.timeoutSec - (SystemClock.elapsedRealtime() - startMs) / 1000); }
+
+    /** What is in use right now, or null. */
+    String liveText() {
+        boolean c = camLive, m = micLive;
+        return c && m ? "LIVE: camera + microphone" : c ? "LIVE: camera" : m ? "LIVE: microphone" : null;
+    }
+
+    // ------------------------------------------------------------------ health
+    private static int readInt(String path) {
+        try {
+            BufferedReader r = new BufferedReader(new FileReader(path));
+            try { return Integer.parseInt(r.readLine().trim()); } finally { r.close(); }
+        } catch (Exception e) { return Integer.MIN_VALUE; }
+    }
+    private static final String TEMP = "/sys/devices/platform/notle_pcb_sensor.0/temperature";
+    private static final String GAUGE = "/sys/class/power_supply/bq27520-0", OLD_GAUGE = "/sys/class/power_supply/twl6030_battery";
+    private static double tempC() { int v = readInt(TEMP); return v == Integer.MIN_VALUE ? Double.NaN : v / 1000.0; }
+    /** Battery current in mA, negative while discharging; 0 if it can't be read. */
+    private static int currentMa() {
+        int v = readInt(GAUGE + "/current_now");
+        if (v == Integer.MIN_VALUE) v = readInt(OLD_GAUGE + "/current_now");
+        return v == Integer.MIN_VALUE ? 0 : v / 1000;
+    }
+    private int battery() {
+        Intent b = ctx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (b == null) return -1;
+        int l = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1), s = b.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+        return l < 0 || s <= 0 ? -1 : l * 100 / s;
+    }
+    // The blue unit's twl6030 gauge reads the voltage, which sags under load: there the battery stop uses the level at the
+    // start minus the charge drawn since. The bq27520 of the XE24 unit is a real gauge and is used as it is.
+    private static final int BATTERY_MAH = 570;
+    private final boolean voltageGauge = !new File(GAUGE).exists() && new File(OLD_GAUGE).exists();
+    private int batteryAtStart = -1;
+    private double usedMah = 0;
+    private long lastBatMs = 0;
+    private synchronized int batteryEstimate(int gauge) {
+        long now = SystemClock.elapsedRealtime();
+        int ma = currentMa();
+        if (lastBatMs > 0 && ma < 0) usedMah += -ma * (now - lastBatMs) / 3600000.0;
+        lastBatMs = now;
+        return voltageGauge ? (int) Math.round(batteryAtStart - usedMah / BATTERY_MAH * 100) : gauge;
+    }
+
+    // ------------------------------------------------------------------ life
+    /** Starts the server. Returns null, or why it can't start. Called on the main thread, does no network work. */
+    String start() {
+        double t = tempC();
+        batteryAtStart = battery();
+        if (Double.isNaN(t)) return "can't read the Glass's temperature";
+        if (t >= opt.maxTempC) return "too warm: " + t + " C (limit " + opt.maxTempC + ")";
+        if (batteryAtStart < opt.minBattery) return "battery at " + batteryAtStart + " % (needs " + opt.minBattery + ")";
+        WifiManager wm = (WifiManager) ctx.getSystemService(Context.WIFI_SERVICE);
+        final int ip = wm.getConnectionInfo() == null ? 0 : wm.getConnectionInfo().getIpAddress();
+        if (ip == 0) return "no Wi-Fi";
+        // full-high-perf turns off the Wi-Fi power saving that otherwise adds seconds of delay
+        wifi = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, TAG);
+        wifi.setReferenceCounted(false);
+        wifi.acquire();
+        wake = ((PowerManager) ctx.getSystemService(Context.POWER_SERVICE)).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, TAG);
+        wake.setReferenceCounted(false);
+        wake.acquire((opt.timeoutSec + 15) * 1000L);   // lapses by itself
+        new Thread("server") { public void run() { serve(ip); } }.start();
+        return null;
+    }
+
+    void stop(String why) {
+        synchronized (lifeLock) {
+            if (stopReason == null) stopReason = why;
+            running = false;
+            lifeLock.notifyAll();
+        }
+        ServerSocket ss = server;
+        if (ss != null) try { ss.close(); } catch (IOException e) { }
+        synchronized (jpegLock) { jpegLock.notifyAll(); }
+        synchronized (yuvLock) { yuvLock.notifyAll(); }
+    }
+
+    boolean awaitStopped(long ms) {
+        try { return stoppedLatch.await(ms, TimeUnit.MILLISECONDS); } catch (InterruptedException e) { return false; }
+    }
+
+    private void serve(int ip) {
+        camThread = new HandlerThread("cam");
+        camThread.start();
+        camHandler = new Handler(camThread.getLooper());
+        try {
+            byte[] a = { (byte) ip, (byte) (ip >> 8), (byte) (ip >> 16), (byte) (ip >> 24) };
+            server = new ServerSocket();
+            server.setReuseAddress(true);
+            server.bind(new InetSocketAddress(InetAddress.getByAddress(a), opt.port), 8);
+            server.setSoTimeout(1000);
+            log("serving on port " + opt.port + " for " + opt.allow.size() + " address(es), " + opt.timeoutSec + " s, " + opt.w + "x"
+                    + opt.h + " <=" + opt.fps + " fps q" + opt.quality + ", " + tempC() + " C, battery " + batteryAtStart + " %");
+            thread("encoder", new Runnable() { public void run() { encoderLoop(); } });
+            thread("watchdog", new Runnable() { public void run() { watchdog(); } });
+            while (running) {
+                final Socket s;
+                try { s = server.accept(); } catch (SocketTimeoutException e) { continue; }
+                if (!opt.allow.contains(s.getInetAddress().getHostAddress())) { log("refused a connection from another address"); s.close(); continue; }
+                thread("client", new Runnable() { public void run() { new Client(s).handle(); } });
+            }
+        } catch (Throwable t) {
+            if (running) { Log.e(TAG, "server", t); stop("server error: " + t.getMessage()); }
+        } finally {
+            shutdown();
+        }
+    }
+
+    private static void thread(String name, Runnable r) {
+        Thread t = new Thread(r, name);
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void shutdown() {
+        log("stopping: " + stopReason);
+        if (server != null) try { server.close(); } catch (IOException e) { }
+        synchronized (audioLock) { for (ArrayBlockingQueue<Chunk> q : audioClients) q.offer(END); }
+        closeCamera();
+        Thread at;
+        synchronized (audioLock) { at = audioThread; }
+        if (at != null) try { at.join(3000); } catch (InterruptedException e) { }
+        camThread.quit();
+        if (wifi != null) wifi.release();
+        if (wake != null && wake.isHeld()) wake.release();
+        boolean clean = !camLive && !micLive;
+        log("stopped: " + stopReason + "; camera " + (camLive ? "ON" : "off") + ", microphone " + (micLive ? "ON" : "off") + ", "
+                + framesOut + " frames sent out, " + tempC() + " C, battery " + battery() + " %");
+        stoppedLatch.countDown();
+        ui.stopped(stopReason);
+        if (!clean) {   // a hung camera or microphone call: ending the process is what surely lets go of both
+            Log.e(TAG, "camera or microphone did not close; ending the process");
+            android.os.Process.killProcess(android.os.Process.myPid());
+        }
+    }
+
+    private void watchdog() {
+        long lastLog = 0;
+        while (running) {
+            long now = SystemClock.elapsedRealtime();
+            double t = tempC();
+            int gauge = battery(), est = batteryEstimate(gauge);
+            if (secondsLeft() <= 0) stop("time is up (" + opt.timeoutSec + " s)");
+            else if (Double.isNaN(t)) stop("can't read the temperature");
+            else if (t >= opt.maxTempC) stop("too hot: " + t + " C");
+            else if (est < opt.minBattery) stop("battery low: " + est + " %");
+            else if (gauge < 5) stop("battery gauge reads " + gauge + " %");
+            // a client that stopped reading (its computer went away) must not keep the camera or microphone on
+            synchronized (clients) { for (Client c : clients) c.dropIfStuck(now); }
+            if (now - lastLog >= 10000) {
+                lastLog = now;
+                log(t + " C, battery " + gauge + " % (est " + est + "), " + currentMa() + " mA, camera " + camLive + ", mic " + micLive
+                        + ", clients " + videoClients + "/" + audioClientsN + ", frames " + framesIn + "/" + framesOut);
+            }
+            synchronized (lifeLock) { try { if (running) lifeLock.wait(1000); } catch (InterruptedException e) { } }
+        }
+    }
+
+    // ------------------------------------------------------------------ camera
+    private HandlerThread camThread;
+    private Handler camHandler;
+    private Camera camera;                 // touched on camThread only
+    private SurfaceTexture surface;
+    private final Object camLock = new Object();
+    private int camUsers = 0;              // guarded by camLock
+    private volatile boolean camLive = false;      // from just before the camera opens until it is released
+    private volatile String camBroken;
+    private volatile boolean previewing = false;
+    private int frameW, frameH, bufSize;
+    private volatile String camInfo = "";
+
+    private final Object jpegLock = new Object();  // latest encoded frame
+    private byte[] latestJpeg;
+    private long latestSeq = 0, latestTs = 0;
+    private volatile long framesIn = 0, framesOut = 0;
+
+    private final Object yuvLock = new Object();   // frame handed from the camera callback to the encoder
+    private byte[] pendingYuv;
+    private long pendingTs;
+    private Camera pendingCam;
+
+    private interface CamCall { void run() throws Exception; }
+
+    private void onCam(final CamCall c, long ms) throws IOException {
+        final Throwable[] err = new Throwable[1];
+        final CountDownLatch done = new CountDownLatch(1);
+        if (!camHandler.post(new Runnable() { public void run() {
+            try { c.run(); } catch (Throwable t) { err[0] = t; } finally { done.countDown(); }
+        }})) throw new CaptureException("the server is stopping");
+        try { if (!done.await(ms, TimeUnit.MILLISECONDS)) throw new CaptureException("the camera does not answer"); }
+        catch (InterruptedException e) { throw new CaptureException("interrupted"); }
+        if (err[0] instanceof CaptureException) throw (CaptureException) err[0];
+        if (err[0] != null) { Log.w(TAG, "camera", err[0]); throw new CaptureException("camera error: " + err[0].getMessage()); }
+    }
+
+    private static Camera.Size nearest(List<Camera.Size> sizes, int w, int h) {
+        Camera.Size b = null;
+        for (Camera.Size s : sizes)
+            if (b == null || Math.abs(s.width * s.height - w * h) < Math.abs(b.width * b.height - w * h)) b = s;
+        return b;
+    }
+
+    /** The stock camera app may still hold the camera for a moment after its screen is left: three tries, then say so. */
+    private Camera openOnce() throws CaptureException {
+        RuntimeException last = null;
+        for (int i = 0; i < 3 && running; i++) {
+            if (i > 0) SystemClock.sleep(700);
+            try {
+                Camera c = Camera.open();
+                if (c == null) throw new CaptureException("no camera found");
+                return c;
+            } catch (RuntimeException e) { last = e; log("camera open, try " + (i + 1) + ": " + e.getMessage()); }
+        }
+        if (!running) throw new CaptureException("the server is stopping");
+        throw new CaptureException("camera busy: another app is using it" + (last == null ? "" : " (" + last.getMessage() + ")"));
+    }
+
+    private void openCamera() throws IOException {
+        onCam(new CamCall() { public void run() throws Exception {
+            if (camera != null && camBroken == null) return;
+            if (camera != null) releaseOnCam();
+            if (!running) throw new CaptureException("the server is stopping");
+            camLive = true;
+            camBroken = null;
+            if (!ui.showLive()) { camLive = false; ui.changed(); throw new CaptureException("refused: the LIVE sign can't be shown (the app is not on the display)"); }
+            Camera c = null;
+            try {
+                c = openOnce();
+                camera = c;
+                c.setErrorCallback(new Camera.ErrorCallback() { public void onError(int e, Camera cam) {
+                    if (cam == camera) { camBroken = "the camera stopped (error " + e + ")"; error(camBroken); synchronized (jpegLock) { jpegLock.notifyAll(); } }
+                }});
+                Camera.Parameters p = c.getParameters();
+                Camera.Size ps = nearest(p.getSupportedPreviewSizes(), opt.w, opt.h);
+                p.setPreviewSize(ps.width, ps.height);
+                p.setPreviewFormat(ImageFormat.NV21);
+                int[] r = fpsRange(p.getSupportedPreviewFpsRange());
+                if (r != null) p.setPreviewFpsRange(r[0], r[1]);
+                Camera.Size pic = null;
+                for (Camera.Size s : p.getSupportedPictureSizes()) if (pic == null || s.width * s.height > pic.width * pic.height) pic = s;
+                if (pic != null) p.setPictureSize(pic.width, pic.height);
+                p.setJpegQuality(90);
+                List<String> fm = p.getSupportedFocusModes();
+                if (fm != null && fm.contains(Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO)) p.setFocusMode(Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO);
+                c.setParameters(p);
+                frameW = ps.width; frameH = ps.height;
+                bufSize = frameW * frameH * ImageFormat.getBitsPerPixel(ImageFormat.NV21) / 8;
+                surface = new SurfaceTexture(10);
+                c.setPreviewTexture(surface);
+                startPreviewOnCam();
+                camInfo = frameW + "x" + frameH + " at " + (r == null ? "default" : r[0] / 1000 + "-" + r[1] / 1000) + " fps, stills "
+                        + (pic == null ? "?" : pic.width + "x" + pic.height);
+                log("camera on: " + camInfo);
+            } catch (Throwable t) {
+                releaseOnCam();
+                if (t instanceof Exception) throw (Exception) t;
+                throw new CaptureException("camera error: " + t);
+            }
+        }}, 15000);
+    }
+
+    /** API 19 Glass gives a garbled preview unless a fixed 30 fps range is set; elsewhere the smallest range that reaches the cap. */
+    private int[] fpsRange(List<int[]> ranges) {
+        if (ranges == null) return null;
+        int[] pick = null;
+        for (int[] r : ranges) {
+            if (Build.VERSION.SDK_INT >= 19 && r[0] == 30000 && r[1] == 30000) return r;
+            if (r[1] >= opt.fps * 1000 && (pick == null || r[1] < pick[1] || (r[1] == pick[1] && r[0] > pick[0]))) pick = r;
+        }
+        return pick;
+    }
+
+    private void startPreviewOnCam() {
+        final Camera c = camera;
+        c.setPreviewCallbackWithBuffer(new Camera.PreviewCallback() {
+            public void onPreviewFrame(byte[] data, Camera cam) {
+                if (data == null) return;
+                framesIn++;
+                long now = System.currentTimeMillis();
+                synchronized (yuvLock) {
+                    if (pendingYuv != null && pendingCam == cam) cam.addCallbackBuffer(pendingYuv);   // drop the older one
+                    pendingYuv = data; pendingTs = now; pendingCam = cam;
+                    yuvLock.notifyAll();
+                }
+            }
+        });
+        for (int i = 0; i < 3; i++) c.addCallbackBuffer(new byte[bufSize]);
+        c.startPreview();
+        previewing = true;
+    }
+
+    /** On camThread. */
+    private void releaseOnCam() {
+        previewing = false;
+        Camera c = camera;
+        camera = null;
+        synchronized (yuvLock) { pendingYuv = null; pendingCam = null; }
+        if (c != null) {
+            try { c.setPreviewCallbackWithBuffer(null); c.stopPreview(); } catch (RuntimeException e) { }
+            c.release();
+            log("camera off");
+        }
+        if (surface != null) { surface.release(); surface = null; }
+        synchronized (jpegLock) { latestJpeg = null; }
+        camLive = false;
+        ui.changed();
+    }
+
+    /** Closes the camera unless someone (still) uses it. */
+    private void closeCamera() {
+        try {
+            onCam(new CamCall() { public void run() {
+                synchronized (camLock) { if (running && camUsers > 0) return; }
+                if (camera != null) releaseOnCam();
+            }}, 8000);
+        } catch (IOException e) { error(e.getMessage()); }
+    }
+
+    private void camAcquire() throws IOException {
+        synchronized (camLock) { camUsers++; }
+        try { openCamera(); } catch (IOException e) { camRelease(); throw e; }
+    }
+    private void camRelease() {
+        boolean last;
+        synchronized (camLock) { last = --camUsers <= 0; }
+        if (last && running) closeCamera();       // when stopping, shutdown() closes it
+    }
+
+    /** NV21 -> JPEG at most opt.fps times a second, newest frame wins. */
+    private void encoderLoop() {
+        long lastEnc = 0;
+        ByteArrayOutputStream bo = new ByteArrayOutputStream(64 * 1024);
+        while (running) {
+            final byte[] data; long ts; final Camera cam;
+            synchronized (yuvLock) {
+                while (pendingYuv == null && running) { try { yuvLock.wait(500); } catch (InterruptedException e) { } }
+                if (!running) break;
+                data = pendingYuv; ts = pendingTs; cam = pendingCam; pendingYuv = null;
+            }
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastEnc >= 750 / opt.fps) {     // 0.75 of the frame interval: tolerate jitter
+                try {
+                    bo.reset();
+                    new YuvImage(data, ImageFormat.NV21, frameW, frameH, null).compressToJpeg(new Rect(0, 0, frameW, frameH), opt.quality, bo);
+                    byte[] j = bo.toByteArray();
+                    synchronized (jpegLock) { latestJpeg = j; latestSeq++; latestTs = ts; jpegLock.notifyAll(); }
+                    framesOut++;
+                    lastEnc = now;
+                } catch (RuntimeException e) { log("encode: " + e); }
+            }
+            camHandler.post(new Runnable() { public void run() {
+                if (previewing && cam == camera && data.length == bufSize) cam.addCallbackBuffer(data);
+            }});
+        }
+    }
+
+    private byte[] takePicture() throws IOException {
+        final byte[][] out = new byte[1][];
+        final CountDownLatch done = new CountDownLatch(1);
+        onCam(new CamCall() { public void run() throws Exception {
+            if (camera == null) throw new CaptureException("the camera is closed");
+            previewing = false;
+            camera.takePicture(null, null, new Camera.PictureCallback() {
+                public void onPictureTaken(byte[] data, Camera cam) {
+                    out[0] = data;
+                    done.countDown();
+                    boolean others;
+                    synchronized (camLock) { others = running && camUsers > 1; }
+                    if (cam == camera && others) try { startPreviewOnCam(); } catch (RuntimeException e) { camBroken = "preview did not restart"; }
+                }
+            });
+        }}, 8000);
+        try { if (!done.await(12, TimeUnit.SECONDS)) throw new CaptureException("the camera gave no photo"); }
+        catch (InterruptedException e) { throw new CaptureException("interrupted"); }
+        if (out[0] == null) throw new CaptureException("the camera gave an empty photo");
+        return out[0];
+    }
+
+    // ------------------------------------------------------------------ microphone
+    private static final int RATE = 16000, CHUNK = 640;     // 20 ms of 16 kHz mono s16
+    private final Object audioLock = new Object();
+    private final List<ArrayBlockingQueue<Chunk>> audioClients = new ArrayList<ArrayBlockingQueue<Chunk>>();
+    private Thread audioThread;                             // guarded by audioLock
+    private int audioSource;
+    private volatile boolean micLive = false;               // from just before the microphone opens until it is released
+    private volatile String micError;
+    private volatile long audioChunks = 0;
+    private static class Chunk { final byte[] b; final long ts; Chunk(byte[] b, long ts) { this.b = b; this.ts = ts; } }
+    private static final Chunk END = new Chunk(new byte[0], 0);
+
+    private ArrayBlockingQueue<Chunk> audioSubscribe(int src) throws CaptureException {
+        ArrayBlockingQueue<Chunk> q = new ArrayBlockingQueue<Chunk>(500);   // 10 s of slack
+        synchronized (audioLock) {
+            if (!running) throw new CaptureException("the server is stopping");
+            if (audioThread != null && audioSource != src && !audioClients.isEmpty()) throw new CaptureException("microphone in use with another setting");
+            audioClients.add(q);
+            if (audioThread == null) startAudio(src);
+        }
+        return q;
+    }
+    private void startAudio(final int src) {      // audioLock held
+        audioSource = src;
+        audioThread = new Thread("audio") { public void run() { audioLoop(src); } };
+        audioThread.start();
+    }
+
+    private void audioLoop(int src) {
+        AudioRecord ar = null;
+        boolean failed = false;
+        micError = null;
+        micLive = true;
+        try {
+            if (!ui.showLive()) throw new CaptureException("refused: the LIVE sign can't be shown (the app is not on the display)");
+            int min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            ar = new AudioRecord(src, RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(min, RATE * 2));
+            if (ar.getState() != AudioRecord.STATE_INITIALIZED) throw new CaptureException("microphone busy or not available");
+            ar.startRecording();
+            if (ar.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) throw new CaptureException("microphone busy: another app is using it");
+            log("microphone on");
+            while (running) {
+                byte[] b = new byte[CHUNK];
+                for (int got = 0; got < CHUNK; ) {
+                    int n = ar.read(b, got, CHUNK - got);
+                    if (n <= 0) throw new CaptureException("microphone read error " + n);
+                    got += n;
+                }
+                long ts = System.currentTimeMillis() - 20;      // time of this chunk's first sample, roughly
+                audioChunks++;
+                synchronized (audioLock) {
+                    if (audioClients.isEmpty()) break;
+                    for (ArrayBlockingQueue<Chunk> q : audioClients) q.offer(new Chunk(b, ts));
+                }
+            }
+        } catch (Throwable t) {
+            failed = true;
+            micError = t instanceof CaptureException ? t.getMessage() : "microphone error: " + t;
+            error(micError);
+        } finally {
+            if (ar != null) { try { ar.stop(); } catch (IllegalStateException e) { } ar.release(); log("microphone off"); }
+            synchronized (audioLock) {
+                micLive = false;
+                audioThread = null;
+                if (failed || !running) {
+                    for (ArrayBlockingQueue<Chunk> q : audioClients) q.offer(END);
+                    audioClients.clear();
+                } else if (!audioClients.isEmpty()) startAudio(src);    // someone subscribed while this thread was ending
+            }
+            ui.changed();
+        }
+    }
+
+    /** n short beeps on the Glass's speaker: the wearer hears when listening starts (1) and ends (2). */
+    private void beep(int n) {
+        ToneGenerator tg = null;
+        try {
+            tg = new ToneGenerator(AudioManager.STREAM_MUSIC, 90);
+            for (int i = 0; i < n; i++) { tg.startTone(ToneGenerator.TONE_PROP_BEEP, 150); Thread.sleep(250); }
+        } catch (Exception e) { log("beep: " + e); }
+        finally { if (tg != null) tg.release(); }
+    }
+
+    private static byte[] wavHeader(long dataBytes) {
+        long riff = dataBytes < 0 ? 0xFFFFFFFFL : 36 + dataBytes, data = dataBytes < 0 ? 0xFFFFFFFFL : dataBytes;
+        byte[] h = new byte[44];
+        put(h, 0, "RIFF"); le(h, 4, riff, 4); put(h, 8, "WAVE"); put(h, 12, "fmt ");
+        le(h, 16, 16, 4); le(h, 20, 1, 2); le(h, 22, 1, 2); le(h, 24, RATE, 4); le(h, 28, RATE * 2, 4); le(h, 32, 2, 2); le(h, 34, 16, 2);
+        put(h, 36, "data"); le(h, 40, data, 4);
+        return h;
+    }
+    private static void put(byte[] b, int o, String s) { for (int i = 0; i < 4; i++) b[o + i] = (byte) s.charAt(i); }
+    private static void le(byte[] b, int o, long v, int n) { for (int i = 0; i < n; i++) b[o + i] = (byte) (v >> (8 * i)); }
+
+    // ------------------------------------------------------------------ clients
+    private volatile int videoClients = 0, audioClientsN = 0;
+    private final Set<Client> clients = new HashSet<Client>();
+
+    private String status() throws JSONException {
+        JSONObject j = new JSONObject();
+        double t = tempC();
+        int b = battery();
+        j.put("app", "local.glasscam " + VERSION).put("uptime_s", (SystemClock.elapsedRealtime() - startMs) / 1000)
+                .put("timeout_left_s", secondsLeft()).put("camera_on", camLive).put("mic_on", micLive)
+                .put("showing", ui.showing()).put("display", liveText() == null ? "ready" : liveText())
+                .put("video_clients", videoClients).put("audio_clients", audioClientsN)
+                .put("frames_in", framesIn).put("frames_out", framesOut).put("audio_chunks", audioChunks)
+                .put("size", opt.w + "x" + opt.h).put("fps_cap", opt.fps).put("quality", opt.quality).put("camera_info", camInfo)
+                .put("temp_c", Double.isNaN(t) ? -1 : t).put("battery", b).put("current_ma", currentMa())
+                .put("last_error", lastError == null ? "" : lastError).put("device_ms", System.currentTimeMillis());
+        return j.toString();
+    }
+
+    private class Client {
+        private final Socket s;
+        private OutputStream out;
+        private boolean headSent = false;
+        private volatile long writingSince = 0;
+
+        Client(Socket s) { this.s = s; }
+
+        void dropIfStuck(long now) {
+            long w = writingSince;
+            if (w > 0 && now - w > 8000) { log("dropping a client that stopped reading"); try { s.close(); } catch (IOException e) { } }
+        }
+
+        private void write(byte[] b, int n) throws IOException {
+            writingSince = SystemClock.elapsedRealtime();
+            try { out.write(b, 0, n); } finally { writingSince = 0; }
+        }
+        private void write(byte[] b) throws IOException { write(b, b.length); }
+
+        private void head(String status, String type, long len, String extra) throws IOException {
+            headSent = true;
+            write(("HTTP/1.0 " + status + "\r\nContent-Type: " + type + "\r\nCache-Control: no-cache\r\nConnection: close\r\n"
+                    + (len >= 0 ? "Content-Length: " + len + "\r\n" : "") + (extra == null ? "" : extra) + "\r\n").getBytes("UTF-8"));
+        }
+        private void text(String status, String body) throws IOException {
+            byte[] b = body.getBytes("UTF-8");
+            head(status, body.startsWith("{") ? "application/json" : "text/plain; charset=utf-8", b.length, null);
+            write(b);
+        }
+
+        void handle() {
+            synchronized (clients) { clients.add(this); }
+            String path = "?";
+            try {
+                s.setTcpNoDelay(true);
+                s.setSoTimeout(10000);
+                out = s.getOutputStream();
+                InputStream in = s.getInputStream();
+                String line = readLine(in);
+                if (line == null) return;
+                for (int i = 0; i < 100; i++) { String h = readLine(in); if (h == null || h.length() == 0) break; }
+                String[] parts = line.split(" ");
+                String target = parts.length > 1 ? parts[1] : "/";
+                int qi = target.indexOf('?');
+                path = qi >= 0 ? target.substring(0, qi) : target;
+                Map<String, String> q = query(qi >= 0 ? target.substring(qi + 1) : "");
+                if (path.equals("/status")) text("200 OK", status());
+                else if (path.equals("/time")) text("200 OK", "{\"ms\":" + System.currentTimeMillis() + "}");
+                else if (path.equals("/stop")) { text("200 OK", "{\"stopping\":true}"); Streamer.this.stop("asked to stop"); }
+                else if (path.equals("/video.mjpeg")) video();
+                else if (path.equals("/snap.jpg")) snap(q);
+                else if (path.equals("/audio.wav")) audio(q);
+                else text("404 Not Found", "endpoints: /video.mjpeg /snap.jpg /audio.wav?secs=N /status /time /stop\n");
+            } catch (CaptureException e) {
+                if (!e.getMessage().equals(lastError)) error(e.getMessage());
+                if (!headSent) try { text("503 Service Unavailable", e.getMessage() + "\n"); } catch (IOException e2) { }
+            } catch (IOException e) {
+                // the client went away
+            } catch (Throwable t) {
+                Log.e(TAG, "client " + path, t);
+                if (!headSent) try { text("500 Internal Server Error", t + "\n"); } catch (IOException e2) { }
+            } finally {
+                synchronized (clients) { clients.remove(this); }
+                try { s.close(); } catch (IOException e) { }
+            }
+        }
+
+        private void video() throws IOException {
+            // a small send buffer queues at most about one frame, so newer frames replace stale ones instead of waiting
+            s.setSendBufferSize(16 * 1024);
+            camAcquire();
+            synchronized (clients) { videoClients++; }
+            try {
+                long seen;
+                synchronized (jpegLock) { seen = latestSeq; }
+                boolean first = true;
+                while (running) {
+                    byte[] j; long ts;
+                    synchronized (jpegLock) {
+                        long end = SystemClock.elapsedRealtime() + 5000;
+                        while (running && camBroken == null && (latestSeq == seen || latestJpeg == null)) {
+                            long left = end - SystemClock.elapsedRealtime();
+                            if (left <= 0) throw new CaptureException("the camera gives no pictures");
+                            try { jpegLock.wait(left); } catch (InterruptedException e) { return; }
+                        }
+                        if (!running) break;
+                        if (camBroken != null) throw new CaptureException(camBroken);
+                        j = latestJpeg; ts = latestTs; seen = latestSeq;
+                    }
+                    if (first) { head("200 OK", "multipart/x-mixed-replace; boundary=glassframe", -1, null); first = false; }
+                    write(("--glassframe\r\nContent-Type: image/jpeg\r\nContent-Length: " + j.length + "\r\nX-Timestamp: " + ts
+                            + "\r\nX-Seq: " + seen + "\r\n\r\n").getBytes("UTF-8"));
+                    write(j);
+                    write(new byte[] { '\r', '\n' });
+                }
+            } finally {
+                synchronized (clients) { videoClients--; }
+                camRelease();
+            }
+        }
+
+        private void snap(Map<String, String> q) throws IOException {
+            byte[] j;
+            synchronized (snapLock) {
+                camAcquire();
+                try {
+                    // ~1.5 s of preview lets exposure and white balance settle
+                    long t0 = SystemClock.elapsedRealtime(), in0 = framesIn;
+                    while (running && SystemClock.elapsedRealtime() - t0 < 1500) SystemClock.sleep(50);
+                    if (framesIn == in0) throw new CaptureException("the camera gives no pictures");
+                    if ("preview".equals(q.get("size"))) synchronized (jpegLock) { j = latestJpeg; }
+                    else j = takePicture();
+                } finally {
+                    camRelease();       // the camera is off before the transfer starts
+                }
+            }
+            if (j == null) throw new CaptureException("the camera gave no photo");
+            log("still: " + j.length + " bytes");
+            head("200 OK", "image/jpeg", j.length, "X-Timestamp: " + System.currentTimeMillis() + "\r\n");
+            for (int o = 0; o < j.length; o += 16384) {      // in pieces, so that a slow transfer is not taken for a stuck one
+                writingSince = SystemClock.elapsedRealtime();
+                try { out.write(j, o, Math.min(16384, j.length - o)); } finally { writingSince = 0; }
+            }
+        }
+
+        private void audio(Map<String, String> q) throws IOException {
+            int secs = 0;
+            if (q.containsKey("secs")) try { secs = Integer.parseInt(q.get("secs")); } catch (NumberFormatException e) { text("400 Bad Request", "bad secs\n"); return; }
+            long total = secs > 0 ? (long) secs * RATE * 2 : -1;
+            boolean cue = "1".equals(q.get("beep"));
+            if (cue) beep(1);
+            ArrayBlockingQueue<Chunk> qq = audioSubscribe("voice".equals(q.get("src")) ? MediaRecorder.AudioSource.VOICE_RECOGNITION : MediaRecorder.AudioSource.MIC);
+            synchronized (clients) { audioClientsN++; }
+            try {
+                Chunk c = qq.poll(6, TimeUnit.SECONDS);
+                if (c == null || c == END) throw new CaptureException(micError != null ? micError : "the microphone did not start");
+                head("200 OK", "audio/wav", total < 0 ? -1 : 44 + total, "X-Timestamp: " + c.ts + "\r\n");
+                write(wavHeader(total));
+                long sent = 0;
+                while (running && c != null && c != END) {
+                    int n = c.b.length;
+                    if (total >= 0 && sent + n > total) n = (int) (total - sent);
+                    write(c.b, n);
+                    sent += n;
+                    if (total >= 0 && sent >= total) break;
+                    c = qq.poll(5, TimeUnit.SECONDS);
+                }
+            } catch (InterruptedException e) {
+                // stopping
+            } finally {
+                synchronized (clients) { audioClientsN--; }
+                synchronized (audioLock) { audioClients.remove(qq); }
+            }
+            if (cue) beep(2);
+        }
+    }
+    private final Object snapLock = new Object();
+
+    private static Map<String, String> query(String q) {
+        Map<String, String> m = new HashMap<String, String>();
+        for (String kv : q.split("&")) { int i = kv.indexOf('='); if (i > 0) m.put(kv.substring(0, i), kv.substring(i + 1)); }
+        return m;
+    }
+
+    private static String readLine(InputStream in) throws IOException {
+        StringBuilder sb = new StringBuilder();
+        for (int c; (c = in.read()) >= 0; ) {
+            if (c == '\n') return sb.toString().trim();
+            if (sb.length() > 4096) throw new IOException("line too long");
+            sb.append((char) c);
+        }
+        return sb.length() > 0 ? sb.toString() : null;
+    }
+}

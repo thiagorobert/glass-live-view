@@ -1,0 +1,8 @@
+work/
+sdk/
+*.apk
+*.p12
+*.jks
+*.keystore
+*.class
+*.dex
