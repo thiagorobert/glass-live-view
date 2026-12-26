@@ -187,8 +187,8 @@ class Streamer {
         int l = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1), s = b.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
         return l < 0 || s <= 0 ? -1 : l * 100 / s;
     }
-    // The blue unit's twl6030 gauge reads the voltage, which sags under load: there the battery stop uses the level at the
-    // start minus the charge drawn since. The bq27520 of the XE24 unit is a real gauge and is used as it is.
+    // The Android 4.0.4 unit's twl6030 gauge reads the voltage, which sags under load: there the battery stop uses the level at the
+    // start minus the charge drawn since. The bq27520 of the 4.4.4 unit is a real gauge and is used as it is.
     private static final int BATTERY_MAH = 570;
     private final boolean voltageGauge = !new File(GAUGE).exists() && new File(OLD_GAUGE).exists();
     private int batteryAtStart = -1;
